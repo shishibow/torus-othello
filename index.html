@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>トーラスオセロ</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: sans-serif; margin: 0; padding: 16px; background: #1a1a2e; color: #eee; text-align: center; }
+  h1 { font-size: 22px; margin: 4px 0 12px; }
+  #board { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; width: min(92vw, 480px); margin: 12px auto; background: #0a5c2e; padding: 6px; border-radius: 8px; }
+  .cell { aspect-ratio: 1; background: #128a43; border-radius: 4px; display: flex; align-items: center; justify-content: center; cursor: pointer; position: relative; }
+  .cell.hint::after { content: ""; width: 26%; height: 26%; border-radius: 50%; background: rgba(255,255,255,.35); }
+  .stone { width: 82%; height: 82%; border-radius: 50%; box-shadow: 0 2px 4px rgba(0,0,0,.5); }
+  .black { background: radial-gradient(circle at 35% 35%, #555, #000); }
+  .white { background: radial-gradient(circle at 35% 35%, #fff, #bbb); }
+  .last { outline: 3px solid #ffd54f; outline-offset: -3px; }
+  button, input { font-size: 16px; padding: 10px 14px; border-radius: 8px; border: none; margin: 4px; }
+  button { background: #e94560; color: #fff; cursor: pointer; min-height: 48px; }
+  button.sub { background: #444; }
+  input { width: 180px; text-align: center; text-transform: uppercase; }
+  #status { min-height: 24px; font-size: 17px; margin: 8px 0; }
+  #score { font-size: 18px; }
+  .row { margin: 8px 0; }
+  small { color: #aaa; }
+</style>
+</head>
+<body>
+<h1>トーラスオセロ</h1>
+<div class="row" id="menu">
+  <button id="createBtn">ルームを作る（IDは自動発行）</button>
+  <br>
+  <input id="roomInput" placeholder="相手のルームID" maxlength="8">
+  <button id="joinBtn">参加する</button>
+  <br>
+  <button id="soloBtn" class="sub">1人で試す（両方操作）</button>
+</div>
+<div id="status">ルームを作るか、IDを入れて参加してください</div>
+<div id="score"></div>
+<div id="board"></div>
+<div class="row">
+  <button id="resetBtn" class="sub" style="display:none">もう一局</button>
+</div>
+<small>盤面の端は反対側につながっています（斜めも）。返すには自分の石がもう1個必要です。</small>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const N = 8;
+const DIRS = [[-1,-1],[-1,0],[-1,1],[0,-1],[0,1],[1,-1],[1,0],[1,1]];
+let board, turn, myColor = 0, conn = null, peer = null, lastMove = -1, gameOver = false;
+// board: 0 empty, 1 black, 2 white. turn: 1 or 2. myColor: 0 solo, 1 black(host), 2 white(guest)
+
+function idx(x, y) { return ((y + N) % N) * N + ((x + N) % N); }
+
+function flipsFor(b, x, y, color) {
+  if (b[idx(x, y)] !== 0) return [];
+  const opp = 3 - color;
+  let result = [];
+  for (const [dx, dy] of DIRS) {
+    let line = [];
+    let cx = x + dx, cy = y + dy;
+    // 最大で盤面一周分まで進む。置いた石自身に戻ったら挟めていないので無効。
+    for (let step = 0; step < N; step++) {
+      const i = idx(cx, cy);
+      if (cx % N === ((x % N) + N) % N && cy % N === ((y % N) + N) % N && step > 0) { line = null; break; }
+      if (b[i] === opp) { line.push(i); }
+      else if (b[i] === color) { break; }
+      else { line = null; break; }
+      cx += dx; cy += dy;
+      if (step === N - 1) line = null;
+    }
+    if (line && line.length > 0) {
+      // 反対端に自分の石があるか確認（lineの次が自分の石でなければ無効）
+      const endI = idx(x + dx * (line.length + 1), y + dy * (line.length + 1));
+      if (b[endI] === color) result = result.concat(line);
+    }
+  }
+  return result;
+}
+
+function legalMoves(b, color) {
+  const moves = [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++)
+    if (flipsFor(b, x, y, color).length > 0) moves.push([x, y]);
+  return moves;
+}
+
+function initBoard() {
+  board = new Array(N * N).fill(0);
+  board[idx(3,3)] = 2; board[idx(4,4)] = 2;
+  board[idx(4,3)] = 1; board[idx(3,4)] = 1;
+  turn = 1; lastMove = -1; gameOver = false;
+}
+
+function render() {
+  const el = document.getElementById('board');
+  el.innerHTML = '';
+  const hints = (!gameOver && (myColor === 0 || myColor === turn))
+    ? legalMoves(board, turn).map(([x,y]) => idx(x,y)) : [];
+  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+    const i = idx(x, y);
+    const cell = document.createElement('div');
+    cell.className = 'cell' + (hints.includes(i) ? ' hint' : '') + (i === lastMove ? ' last' : '');
+    if (board[i]) {
+      const s = document.createElement('div');
+      s.className = 'stone ' + (board[i] === 1 ? 'black' : 'white');
+      cell.appendChild(s);
+    }
+    cell.onclick = () => tryMove(x, y, true);
+    el.appendChild(cell);
+  }
+  const black = board.filter(v => v === 1).length;
+  const white = board.filter(v => v === 2).length;
+  document.getElementById('score').textContent = `黒 ${black} - 白 ${white}`;
+}
+
+function setStatus(t) { document.getElementById('status').textContent = t; }
+
+function updateStatus() {
+  if (gameOver) return;
+  const name = turn === 1 ? '黒' : '白';
+  if (myColor === 0) setStatus(`${name}の番`);
+  else if (myColor === turn) setStatus(`あなたの番（${name}）`);
+  else setStatus(`相手の番（${name}）…`);
+}
+
+function applyMove(x, y) {
+  const flips = flipsFor(board, x, y, turn);
+  if (!flips.length) return false;
+  board[idx(x, y)] = turn;
+  flips.forEach(i => board[i] = turn);
+  lastMove = idx(x, y);
+  turn = 3 - turn;
+  if (legalMoves(board, turn).length === 0) {
+    const passed = turn;
+    turn = 3 - turn;
+    if (legalMoves(board, turn).length === 0) {
+      gameOver = true;
+      const black = board.filter(v => v === 1).length;
+      const white = board.filter(v => v === 2).length;
+      const result = black === white ? '引き分け' : (black > white ? '黒の勝ち' : '白の勝ち');
+      setStatus(`終了：${result}（黒${black} - 白${white}）`);
+      document.getElementById('resetBtn').style.display = '';
+    } else {
+      setStatus(`${passed === 1 ? '黒' : '白'}は置ける場所がなくパス`);
+      setTimeout(updateStatus, 1500);
+    }
+  }
+  render();
+  if (!gameOver) updateStatus();
+  return true;
+}
+
+function tryMove(x, y, local) {
+  if (gameOver) return;
+  if (local && myColor !== 0 && myColor !== turn) return;
+  if (applyMove(x, y) && local && conn) conn.send({ type: 'move', x, y });
+}
+
+function startGame() {
+  initBoard();
+  document.getElementById('resetBtn').style.display = 'none';
+  render(); updateStatus();
+}
+
+function setupConn(c) {
+  conn = c;
+  conn.on('data', data => {
+    if (data.type === 'move') tryMove(data.x, data.y, false);
+    if (data.type === 'reset') startGame();
+  });
+  conn.on('close', () => setStatus('相手との接続が切れました'));
+}
+
+function randomId() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from({length: 6}, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+}
+
+document.getElementById('createBtn').onclick = () => {
+  const roomId = randomId();
+  myColor = 1;
+  peer = new Peer('torus-othello-' + roomId);
+  peer.on('open', () => setStatus(`ルームID: ${roomId}（相手に伝えてください。あなたは黒）`));
+  peer.on('connection', c => { setupConn(c); setStatus('相手が参加しました。あなたの番（黒）'); startGame(); });
+  peer.on('error', e => setStatus('エラー: ' + e.type));
+  startGame();
+};
+
+document.getElementById('joinBtn').onclick = () => {
+  const roomId = document.getElementById('roomInput').value.trim().toUpperCase();
+  if (!roomId) { setStatus('ルームIDを入れてください'); return; }
+  myColor = 2;
+  peer = new Peer();
+  peer.on('open', () => {
+    const c = peer.connect('torus-othello-' + roomId);
+    setupConn(c);
+    c.on('open', () => { setStatus('接続しました。相手の番（黒）…'); startGame(); });
+  });
+  peer.on('error', e => setStatus('エラー: ' + e.type + '（ルームIDを確認してください）'));
+};
+
+document.getElementById('soloBtn').onclick = () => { myColor = 0; conn = null; startGame(); };
+document.getElementById('resetBtn').onclick = () => { startGame(); if (conn) conn.send({ type: 'reset' }); };
+
+initBoard(); render();
+</script>
+</body>
+</html>
